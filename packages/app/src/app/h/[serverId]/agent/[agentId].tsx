@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocalSearchParams, useRouter, type Href } from "expo-router";
 import { useIsFocused } from "expo-router/react-navigation";
 import { HostRouteBootstrapBoundary } from "@/components/host-route-bootstrap-boundary";
@@ -14,6 +14,7 @@ import { getHostRuntimeStore, useHostRuntimeSnapshot, useHosts } from "@/runtime
 import { buildHostRootRoute, buildSettingsHostRoute } from "@/utils/host-routes";
 import { toErrorMessage } from "@/utils/error-messages";
 import { navigateToAgent } from "@/utils/navigate-to-agent";
+import { isVoiceStartRequested, usePendingVoiceStartStore } from "@/voice/pending-voice-start";
 
 export default function HostAgentReadyRoute() {
   return (
@@ -29,10 +30,14 @@ function HostAgentReadyRouteContent() {
   const params = useLocalSearchParams<{
     serverId?: string;
     agentId?: string;
+    voice?: string | string[];
   }>();
   const handledNavigationRef = useRef<string | null>(null);
   const serverId = readStringParam(params.serverId);
   const agentId = readStringParam(params.agentId);
+  const wantsVoice = isVoiceStartRequested(params.voice);
+  // The voice request's expiry counts from when the link opened, not from when the host connected.
+  const [linkOpenedAt] = useState(() => Date.now());
   const hosts = useHosts();
   const runtimeSnapshot = useHostRuntimeSnapshot(serverId);
   const client = runtimeSnapshot?.client ?? null;
@@ -115,11 +120,16 @@ function HostAgentReadyRouteContent() {
     handledNavigationRef.current = navigationKey;
 
     if (resolution.kind === "resolved") {
+      if (wantsVoice && isRouteFocused) {
+        // One-shot: hand the request to the agent's composer and drop it from the route.
+        usePendingVoiceStartStore.getState().request({ serverId, agentId }, linkOpenedAt);
+        router.setParams({ voice: undefined });
+      }
       navigateToAgent({ serverId, agentId, workspaceId: resolution.workspaceId, pin: true });
       return;
     }
     router.replace(resolution.kind === "invalid" ? ("/" as Href) : buildHostRootRoute(serverId));
-  }, [agentId, resolution, router, serverId]);
+  }, [agentId, isRouteFocused, linkOpenedAt, resolution, router, serverId, wantsVoice]);
 
   const handleRetry = useCallback(() => {
     if (resolution.kind === "lookupError") {

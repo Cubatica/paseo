@@ -118,6 +118,7 @@ import {
   type AttachmentPersister,
 } from "@/composer/actions";
 import { useVoiceOptional } from "@/contexts/voice-context";
+import { useStartPendingVoice } from "@/composer/use-pending-voice-start";
 import { useToast } from "@/contexts/toast-context";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Shortcut } from "@/components/ui/shortcut";
@@ -1835,6 +1836,15 @@ function ComposerContentImpl({
       toastErrorRef,
     });
   }, [agentId, hasAgent, isConnected, serverId, voice]);
+
+  useStartPendingVoice({
+    serverId,
+    agentId,
+    isComposerVisible: inputRevealed,
+    canStartVoice:
+      mode.showVoice && voice !== null && isConnected && hasAgent && !voice.isVoiceSwitching,
+    startVoice: handleToggleRealtimeVoice,
+  });
 
   const handleRestoreQueuedMessage = useCallback(
     (message: RestoredQueuedMessage) => {
