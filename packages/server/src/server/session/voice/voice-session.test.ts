@@ -73,14 +73,17 @@ class FakeVoiceSttSession extends EventEmitter implements StreamingTranscription
 interface FakeVoiceHost extends VoiceSessionHost {
   readonly emitted: SessionOutboundMessage[];
   readonly spokenInput: Array<{ agentId: string; text: string }>;
+  readonly spokenInputWhileRunning: Array<"queue" | "interrupt" | undefined>;
 }
 
 function createFakeHost(): FakeVoiceHost {
   const emitted: SessionOutboundMessage[] = [];
   const spokenInput: Array<{ agentId: string; text: string }> = [];
+  const spokenInputWhileRunning: Array<"queue" | "interrupt" | undefined> = [];
   return {
     emitted,
     spokenInput,
+    spokenInputWhileRunning,
     emit: (msg) => {
       emitted.push(msg);
     },
@@ -88,8 +91,9 @@ function createFakeHost(): FakeVoiceHost {
       ({ id: agentId, config: { systemPrompt: undefined } }) as unknown as ManagedAgent,
     reloadAgentSession: async (agentId) => ({ id: agentId }) as unknown as ManagedAgent,
     rewriteClosedAgentConfig: async () => {},
-    sendSpokenInput: async (agentId, text) => {
+    sendSpokenInput: async (agentId, text, options) => {
       spokenInput.push({ agentId, text });
+      spokenInputWhileRunning.push(options?.whileRunning);
     },
     interruptAgentIfRunning: async () => {},
     hasActiveAgentRun: () => false,
@@ -428,8 +432,10 @@ describe("VoiceSession streaming transcription", () => {
           }),
           { type: "voice_input_state", payload: { isSpeaking: false, playback: "stop" } },
         ]);
-        expect(interrupted).toEqual([VOICE_AGENT_ID]);
+        // The audio stops; the agent's run is left alone and the words queue behind it.
+        expect(interrupted).toEqual([]);
         expect(host.spokenInput).toEqual([{ agentId: VOICE_AGENT_ID, text: transcript }]);
+        expect(host.spokenInputWhileRunning).toEqual(["queue"]);
         await playback;
       } finally {
         await voiceSession.cleanup();
@@ -438,7 +444,7 @@ describe("VoiceSession streaming transcription", () => {
     },
   );
 
-  test("sound while the agent is still working does not interrupt it; the user's words do", async () => {
+  test("sound while the agent is still working does not interrupt it; the user's words queue", async () => {
     const { voiceSession, detector, sttSession, host } = createVoiceSession();
     host.supportsDeferredBargeIn = () => true;
     host.hasActiveAgentRun = () => true;
@@ -472,14 +478,105 @@ describe("VoiceSession streaming transcription", () => {
         type: "voice_input_state",
         payload: { isSpeaking: false, playback: "stop" },
       });
-      expect(interrupt).toHaveBeenCalledTimes(1);
+      expect(interrupt).not.toHaveBeenCalled();
       await vi.waitFor(() =>
         expect(host.spokenInput).toEqual([
           { agentId: VOICE_AGENT_ID, text: "Make it three sentences." },
         ]),
       );
+      expect(host.spokenInputWhileRunning).toEqual(["queue"]);
     } finally {
       await voiceSession.cleanup();
+    }
+  });
+
+  test("PASEO_BARGE_IN_INTERRUPT_AGENT=1 cancels the agent's run on a barge-in", async () => {
+    vi.stubEnv("PASEO_BARGE_IN_INTERRUPT_AGENT", "1");
+    try {
+      const { voiceSession, detector, sttSession, host } = createVoiceSession();
+      host.supportsDeferredBargeIn = () => true;
+      host.hasActiveAgentRun = () => true;
+      const interrupt = vi.fn(async () => {});
+      host.interruptAgentIfRunning = interrupt;
+      await voiceSession.handleSetVoiceMode(true, VOICE_AGENT_ID);
+      try {
+        detector.emit("speech_started");
+        await settle();
+        detector.emit("speech_stopped");
+        await settle();
+        sttSession.emitCommitted({ segmentId: "words", previousSegmentId: null });
+        sttSession.emitTranscript({
+          segmentId: "words",
+          transcript: "Make it three sentences.",
+          isFinal: true,
+        });
+        await settle();
+        expect(interrupt).toHaveBeenCalledTimes(1);
+        await vi.waitFor(() => expect(host.spokenInputWhileRunning).toEqual(["interrupt"]));
+      } finally {
+        await voiceSession.cleanup();
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  test("PASEO_BARGE_IN=off keeps the reply playing and sends the words after it", async () => {
+    vi.stubEnv("PASEO_BARGE_IN", "off");
+    try {
+      const { voiceSession, detector, sttSession, host, speak } = createVoiceSession(FAKE_TTS);
+      const interrupt = vi.fn(async () => {});
+      host.interruptAgentIfRunning = interrupt;
+      host.supportsDeferredBargeIn = () => true;
+      await voiceSession.handleSetVoiceMode(true, VOICE_AGENT_ID);
+      const playback = speak({ text: "A spoken response." });
+      try {
+        await waitForAudioOutput(host);
+        detector.emit("speech_started");
+        await settle();
+        detector.emit("speech_stopped");
+        await settle();
+        sttSession.emitCommitted({ segmentId: "words", previousSegmentId: null });
+        sttSession.emitTranscript({ segmentId: "words", transcript: "wait, stop", isFinal: true });
+        await settle();
+
+        expect(host.emitted).not.toContainEqual({
+          type: "voice_input_state",
+          payload: { isSpeaking: false, playback: "stop" },
+        });
+        expect(interrupt).not.toHaveBeenCalled();
+        expect(host.spokenInput).toEqual([]);
+
+        const audio = host.emitted.find(isAudioOutput);
+        if (audio?.type !== "audio_output") throw new Error("no audio output");
+        voiceSession.handleAudioPlayed(audio.payload.id);
+        await playback;
+        await vi.waitFor(() =>
+          expect(host.spokenInput).toEqual([{ agentId: VOICE_AGENT_ID, text: "wait, stop" }]),
+        );
+      } finally {
+        await voiceSession.cleanup();
+        await playback.catch(() => {});
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  test("PASEO_VAD_CONFIRM_MS overrides the detector confirmation", async () => {
+    vi.stubEnv("PASEO_VAD_CONFIRM_MS", "500");
+    try {
+      const { voiceSession, turnDetection, host } = createVoiceSession();
+      host.supportsDeferredBargeIn = () => true;
+      await voiceSession.handleSetVoiceMode(true, VOICE_AGENT_ID);
+      try {
+        const [params] = vi.mocked(turnDetection.createSession).mock.calls[0];
+        expect(params.confirmMs).toBe(500);
+      } finally {
+        await voiceSession.cleanup();
+      }
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 

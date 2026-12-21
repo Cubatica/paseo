@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { pcm16leToFloat32 } from "../../../audio.js";
 import type { TurnDetectionSession } from "../../../turn-detection-provider.js";
 import { loadSherpaOnnxNode } from "./sherpa-onnx-node-loader.js";
+import { readVoiceTuning } from "../../../voice-tuning.js";
 
 const DEFAULT_SAMPLE_RATE = 16000;
 const DEFAULT_BUFFER_SIZE_SECONDS = 60;
@@ -122,16 +123,18 @@ export class SherpaSileroVadSession extends EventEmitter implements TurnDetectio
     super();
     this.logger = params.logger;
     const config = params.config ?? {};
+    // PASEO_VAD_* tuning fills in what the caller left unset.
+    const tuning = readVoiceTuning();
     this.requiredSampleRate = config.sampleRate ?? DEFAULT_SAMPLE_RATE;
     this.windowSize = config.windowSize ?? DEFAULT_WINDOW_SIZE;
     this.msPerWindow = (this.windowSize / this.requiredSampleRate) * 1000;
-    this.confirmMs = config.confirmMs ?? DEFAULT_CONFIRM_MS;
-    this.silenceMs = config.silenceMs ?? DEFAULT_SILENCE_MS;
-    this.minWindowDbfs = config.minWindowDbfs ?? DEFAULT_MIN_WINDOW_DBFS;
+    this.confirmMs = config.confirmMs ?? tuning.vadConfirmMs ?? DEFAULT_CONFIRM_MS;
+    this.silenceMs = config.silenceMs ?? tuning.vadSilenceMs ?? DEFAULT_SILENCE_MS;
+    this.minWindowDbfs = config.minWindowDbfs ?? tuning.vadMinDbfs ?? DEFAULT_MIN_WINDOW_DBFS;
     this.silentWindow = new Float32Array(this.windowSize);
     this.recentLoudWindows = Math.ceil((this.confirmMs + DETECTION_LAG_MS) / this.msPerWindow);
 
-    const threshold = config.threshold ?? DEFAULT_SILERO_THRESHOLD;
+    const threshold = config.threshold ?? tuning.vadThreshold ?? DEFAULT_SILERO_THRESHOLD;
 
     this.logger.debug(
       {

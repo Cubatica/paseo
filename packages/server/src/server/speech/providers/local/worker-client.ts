@@ -224,6 +224,11 @@ export class LocalSpeechWorkerClient {
     });
   }
 
+  /** False once the session closed or its worker exited; a new session is needed then. */
+  hasSession(sessionId: string): boolean {
+    return this.activeSessionIds.has(sessionId);
+  }
+
   async createSession(
     kind: LocalSpeechSessionKind,
     emitter: EventEmitter,
@@ -708,6 +713,8 @@ class WorkerBackedTurnDetectionSession extends EventEmitter implements TurnDetec
   public requiredSampleRate = DEFAULT_LOCAL_SAMPLE_RATE;
   private connectedSessionId: string | null = null;
   private connecting: Promise<void> | null = null;
+  private rearming = false;
+  private closed = false;
 
   constructor(
     private readonly client: LocalSpeechWorkerClient,
@@ -738,11 +745,38 @@ class WorkerBackedTurnDetectionSession extends EventEmitter implements TurnDetec
 
   appendPcm16(pcm16le: Buffer): void {
     const sessionId = this.connectedSessionId;
+    if (sessionId && !this.client.hasSession(sessionId)) {
+      // The worker behind this session exited (#4774). Its replacement has no such
+      // session, so open a new one and drop audio until it is ready.
+      this.connectedSessionId = null;
+      this.rearm();
+      return;
+    }
     if (!sessionId) {
+      if (this.rearming) {
+        return;
+      }
       this.emit("error", new Error("Local turn-detection session not connected"));
       return;
     }
     this.client.appendSessionAudio(sessionId, pcm16le);
+  }
+
+  private rearm(): void {
+    if (this.rearming || this.closed) {
+      return;
+    }
+    this.rearming = true;
+    void this.connect()
+      .catch((error: unknown) => {
+        this.emit("error", error instanceof Error ? error : new Error(String(error)));
+      })
+      .finally(() => {
+        this.rearming = false;
+        if (this.closed) {
+          this.close();
+        }
+      });
   }
 
   flush(): void {
@@ -760,6 +794,7 @@ class WorkerBackedTurnDetectionSession extends EventEmitter implements TurnDetec
   }
 
   close(): void {
+    this.closed = true;
     const sessionId = this.connectedSessionId;
     this.connectedSessionId = null;
     if (sessionId) {

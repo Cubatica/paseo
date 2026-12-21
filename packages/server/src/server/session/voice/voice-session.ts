@@ -26,6 +26,7 @@ import type { ManagedAgent } from "../../agent/agent-manager.js";
 import type { AgentSessionConfig } from "../../agent/agent-sdk-types.js";
 import type { LocalSpeechModelId } from "../../speech/providers/local/models.js";
 import { toResolver, type Resolvable } from "../../speech/provider-resolver.js";
+import { readVoiceTuning, type VoiceTuning } from "../../speech/voice-tuning.js";
 import type { SpeechReadinessSnapshot, SpeechReadinessState } from "../../speech/speech-runtime.js";
 
 const PCM_SAMPLE_RATE = 16000;
@@ -140,7 +141,15 @@ export interface VoiceSessionHost {
     agentId: string;
     config: Pick<AgentSessionConfig, "systemPrompt" | "toolPolicy">;
   }): Promise<void>;
-  sendSpokenInput(agentId: string, text: string): Promise<void>;
+  /**
+   * `whileRunning: "queue"` holds the words until a running agent's turn ends instead of
+   * interrupting it. Absent: the words interrupt a running turn, as typed messages do.
+   */
+  sendSpokenInput(
+    agentId: string,
+    text: string,
+    options?: { whileRunning?: "queue" | "interrupt" },
+  ): Promise<void>;
   interruptAgentIfRunning(agentId: string): Promise<void>;
   hasActiveAgentRun(agentId: string | null): boolean;
   /** Whether the client stops a reply on `playback: "stop"`, sent once a transcript has the user's words. */
@@ -191,6 +200,8 @@ export class VoiceSession {
   private processingPhase: ProcessingPhase = "idle";
 
   private isVoiceMode = false;
+  /** PASEO_VAD_* and PASEO_BARGE_IN* settings, read once per session. */
+  private readonly tuning: VoiceTuning = readVoiceTuning();
   /** Set from the moment the detector hears the user until their turn ends. */
   private userTurn: { ended: Promise<boolean>; end: (playHeldSpeech: boolean) => void } | null =
     null;
@@ -207,6 +218,8 @@ export class VoiceSession {
   private bargeInClipTimer: ReturnType<typeof setTimeout> | null = null;
   /** Replies sent to speech: playing (endedAt null) or ended within ECHO_TAIL_MS. */
   private spokenReplies: SpokenReply[] = [];
+  /** Set by a PASEO_BARGE_IN=off verdict: the transcript waits for the reply to finish. */
+  private holdTranscriptUntilReplyEnds = false;
 
   private readonly dictationStreamManager: DictationStreamManager;
   private readonly resolveVoiceTurnDetection: () => TurnDetectionProvider | null;
@@ -635,7 +648,7 @@ export class VoiceSession {
       // A lone "Stop." is shorter than the detector's default confirmation. Reporting
       // sound sooner is safe only where the transcript decides what it interrupts.
       ...(this.host.supportsDeferredBargeIn()
-        ? { speechConfirmMs: DEFERRED_SPEECH_CONFIRM_MS }
+        ? { speechConfirmMs: this.tuning.vadConfirmMs ?? DEFERRED_SPEECH_CONFIRM_MS }
         : {}),
       callbacks: {
         onSpeechStarted: async ({ utteranceId }) => {
@@ -1094,11 +1107,44 @@ export class VoiceSession {
       return true;
     }
 
-    this.sessionLogger.info({ reason: "speech transcribed" }, "Barge-in verdict: reply stops");
     this.emitTranscriptionResult(result, result.text);
+    if (this.tuning.bargeIn === "off") {
+      // Never cut a reply off: the words wait until it has finished.
+      this.sessionLogger.info(
+        { reason: "speech transcribed", bargeIn: "off" },
+        "Barge-in verdict: reply keeps playing, words wait for it to end",
+      );
+      this.holdTranscriptUntilReplyEnds = true;
+      return false;
+    }
+    this.sessionLogger.info({ reason: "speech transcribed" }, "Barge-in verdict: reply stops");
     this.emit({ type: "voice_input_state", payload: { isSpeaking: false, playback: "stop" } });
-    await this.handleAbort();
+    if (this.tuning.bargeInInterruptsAgent) {
+      await this.handleAbort();
+    } else {
+      // Stop the audio only. The agent keeps working and the words reach it as a
+      // follow-up once its turn ends.
+      this.stopReplyAudio("barge-in");
+    }
     return false;
+  }
+
+  /** Cancel speech playing or about to play, without touching the agent's run. */
+  private stopReplyAudio(reason: string): void {
+    this.createAbortController();
+    this.ttsManager.cancelPendingPlaybacks(reason);
+  }
+
+  /** Resolves once no reply audio is playing or queued (or the session closed). */
+  private async waitForReplyAudioToEnd(): Promise<void> {
+    const startedAt = Date.now();
+    while (
+      !this.closed &&
+      this.ttsManager.hasPendingPlayback() &&
+      Date.now() - startedAt < HELD_WORDS_MAX_WAIT_MS
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
   }
 
   private async handleTranscriptionResultPayload(
@@ -1109,6 +1155,7 @@ export class VoiceSession {
     if (result.utteranceId !== undefined) {
       this.pendingClips.delete(result.utteranceId);
     }
+    this.holdTranscriptUntilReplyEnds = false;
     if (clip?.deferred) {
       if (await this.settlePendingBargeIn(result, clip)) {
         return;
@@ -1128,8 +1175,12 @@ export class VoiceSession {
       return;
     }
 
-    // Has content - abort any in-progress stream now
-    this.createAbortController();
+    const holdUntilReplyEnds = this.holdTranscriptUntilReplyEnds;
+    this.holdTranscriptUntilReplyEnds = false;
+    // Has content - abort any in-progress stream now, unless the reply is to finish first.
+    if (!holdUntilReplyEnds) {
+      this.createAbortController();
+    }
 
     if (result.debugRecordingPath) {
       this.emit({
@@ -1183,7 +1234,12 @@ export class VoiceSession {
       return;
     }
 
-    await this.host.sendSpokenInput(agentId, result.text);
+    if (holdUntilReplyEnds) {
+      await this.waitForReplyAudioToEnd();
+    }
+    await this.host.sendSpokenInput(agentId, result.text, {
+      whileRunning: this.tuning.bargeInInterruptsAgent ? "interrupt" : "queue",
+    });
     await this.flushPendingAudioSegments("transcription complete");
   }
 
@@ -1656,6 +1712,8 @@ const ECHO_WARMUP_MS = 3500;
 const MIN_ECHO_WORDS_AFTER_WARMUP = 5;
 /** How long after a reply's playback ends its echo can still reach the microphone. */
 const ECHO_TAIL_MS = 3000;
+/** PASEO_BARGE_IN=off: longest a transcript waits for the reply before it is sent anyway. */
+const HELD_WORDS_MAX_WAIT_MS = 120_000;
 const MAX_SPOKEN_REPLIES = 4;
 /** Share of a held transcript's words that must come from the reply for it to count as echo. */
 const ECHO_WORD_SHARE = 0.7;

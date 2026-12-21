@@ -449,4 +449,45 @@ describe("LocalSpeechWorkerClient", () => {
     });
     await second;
   });
+
+  it("re-arms turn detection on the replacement worker after the worker exits (#4774)", async () => {
+    const { client, workers } = createClient();
+    const provider = new WorkerBackedTurnDetectionProvider(client);
+    const session = provider.createSession({ logger: pino({ level: "silent" }) });
+    const errors: Error[] = [];
+    (session as EventEmitter).on("error", (error: Error) => errors.push(error));
+
+    const connect = session.connect();
+    const firstCreate = workers[0].sent[0];
+    expect(firstCreate).toMatchObject({ type: "session.create", kind: "vad" });
+    workers[0].respond(firstCreate, { requiredSampleRate: 16000 });
+    await connect;
+
+    workers[0].emit("close", null, "SIGKILL");
+    await waitForMicrotasks();
+    expect(errors.length).toBeGreaterThan(0);
+    const errorsAfterExit = errors.length;
+
+    // The next audio opens a session on a new worker instead of failing forever.
+    session.appendPcm16(Buffer.from([1, 2, 3, 4]));
+    await waitForMicrotasks();
+    expect(workers).toHaveLength(2);
+    const secondCreate = workers[1].sent[0];
+    expect(secondCreate).toMatchObject({ type: "session.create", kind: "vad" });
+    // Audio that arrives while the new session opens is dropped quietly.
+    session.appendPcm16(Buffer.from([5, 6, 7, 8]));
+    expect(errors).toHaveLength(errorsAfterExit);
+
+    workers[1].respond(secondCreate, { requiredSampleRate: 16000 });
+    await waitForMicrotasks();
+    session.appendPcm16(Buffer.from([9, 9, 9, 9]));
+    await waitForMicrotasks();
+    expect(workers[1].sent.at(-1)).toMatchObject({
+      type: "session.append",
+      sessionId: secondCreate.sessionId,
+    });
+    expect(errors).toHaveLength(errorsAfterExit);
+    session.close();
+    client.shutdown();
+  });
 });

@@ -1745,7 +1745,13 @@ export class Session {
             this.agentManager.reloadAgentSession(agentId, overrides, reloadOptions),
           rewriteClosedAgentConfig: (rewrite) =>
             this.agentManager.rewriteClosedAgentConfig(rewrite),
-          sendSpokenInput: async (agentId, text) => {
+          sendSpokenInput: async (agentId, text, spokenOptions) => {
+            // Words heard while the agent works wait for its turn to end instead of
+            // cancelling it, so a barge-in costs the audio, not the work.
+            if (spokenOptions?.whileRunning === "queue" && this.hasActiveAgentRun(agentId)) {
+              await this.enqueueSpokenInput(agentId, text);
+              return;
+            }
             await this.handleSendAgentMessage(
               agentId,
               text,
@@ -11202,6 +11208,28 @@ export class Session {
         },
       });
     }
+  }
+
+  /** Queue spoken words for an agent that is running; they go in when its turn ends. */
+  private async enqueueSpokenInput(agentId: string, text: string): Promise<void> {
+    await this.prepareAgentMessage(agentId, text);
+    const author = this.accessSession?.promptAuthor();
+    const receipt = await this.agentMessages.enqueue({
+      recipientId: agentId,
+      text: wrapSpokenInput(text),
+      ...(author ? { author } : {}),
+      activeTurnBehavior: "queue",
+      clearPendingPermissions: false,
+    });
+    this.sessionLogger.info(
+      { agentId, messageId: receipt.messageId },
+      "Spoken input queued while the agent is running",
+    );
+    void receipt.dispatched.catch((error) => {
+      if (error instanceof Error && error.name === "AbortError") return;
+      this.handleAgentRunError(agentId, error, "Failed to dispatch queued spoken input");
+    });
+    await this.agentQueue.flush({ agentId });
   }
 
   private async prepareAgentMessage(agentId: string, text: string): Promise<void> {
