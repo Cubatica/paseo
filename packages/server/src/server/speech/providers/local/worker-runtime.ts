@@ -317,7 +317,7 @@ export class LocalSpeechWorkerRuntime {
         { modelPath: vadModelPath, loadNative: this.loadNative },
         this.logger,
       );
-      const session = provider.createSession({ logger: this.logger });
+      const session = provider.createSession({ logger: this.logger, confirmMs: message.confirmMs });
       this.trackTurnDetectionSession(message.sessionId, session);
       await session.connect();
       this.sessions.set(message.sessionId, session);

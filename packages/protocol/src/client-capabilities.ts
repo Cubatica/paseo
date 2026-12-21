@@ -90,6 +90,12 @@ export const CLIENT_CAPS = {
   // to destroy dirty state (reporting directoryLeftBehind).
   workspaceArchiveWarnings: "workspace_archive_warnings",
   deviceAuth: "device_auth",
+  // COMPAT(voiceDeferredBargeIn): added in v0.16.0, remove the speech-start interrupt
+  // for older clients after 2027-05-12. Capable clients stop assistant
+  // speech on a voice_input_state `playback: "stop"`, so the daemon can leave a reply
+  // playing on detected sound and interrupt only once the transcript has the user's
+  // words. Older clients stop only on `isSpeaking: true`, at speech start.
+  voiceDeferredBargeIn: "voice_deferred_barge_in",
 } as const;
 
 export type ClientCapability = (typeof CLIENT_CAPS)[keyof typeof CLIENT_CAPS];
