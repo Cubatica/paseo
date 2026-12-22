@@ -13,6 +13,7 @@ import {
   ensureSileroVadModel,
   SherpaSileroTurnDetectionProvider,
 } from "./sherpa/silero-vad-provider.js";
+import { loadSmartTurnModel, type EndOfTurnPredictor } from "./sherpa/smart-turn.js";
 import { bufferToWorkerBytes, workerBytesToBuffer } from "./worker-bytes.js";
 import { WorkerModelsDirScope } from "./worker-paths.js";
 import type {
@@ -32,6 +33,7 @@ type LocalSpeechWorkerSessionRequest = Extract<
       | "session.clear"
       | "session.flush"
       | "session.reset"
+      | "session.skipEndOfTurnCheck"
       | "session.close";
   }
 >;
@@ -282,6 +284,27 @@ export class LocalSpeechWorkerRuntime {
     this.unsubscribeBySessionId.set(sessionId, []);
   }
 
+  /** The Smart Turn model, or null when it is off, missing or fails to load. */
+  private async loadEndOfTurn(modelPath: string | undefined): Promise<EndOfTurnPredictor | null> {
+    if (!modelPath) return null;
+    try {
+      const model = await loadSmartTurnModel(modelPath);
+      if (!model) {
+        this.logger.warn(
+          { modelPath },
+          "Smart Turn model or onnxruntime-node missing, ending turns on silence",
+        );
+      }
+      return model;
+    } catch (err) {
+      this.logger.warn(
+        { err, modelPath },
+        "Smart Turn model failed to load, ending turns on silence",
+      );
+      return null;
+    }
+  }
+
   private trackTurnDetectionSession(sessionId: string, session: TurnDetectionSession): void {
     session.on("speech_started", () => {
       this.sendToParent({ type: "session.speech_started", sessionId });
@@ -313,8 +336,25 @@ export class LocalSpeechWorkerRuntime {
       } catch (err) {
         this.logger.warn({ err }, "Failed to provision Silero VAD model, falling back to bundled");
       }
+      const tuning = message.config.turnDetection;
+      const endOfTurn = await this.loadEndOfTurn(tuning?.smartTurn?.modelPath);
       const provider = new SherpaSileroTurnDetectionProvider(
-        { modelPath: vadModelPath, loadNative: this.loadNative },
+        {
+          modelPath: vadModelPath,
+          loadNative: this.loadNative,
+          ...(tuning?.threshold === undefined ? {} : { threshold: tuning.threshold }),
+          ...(tuning?.confirmMs === undefined ? {} : { confirmMs: tuning.confirmMs }),
+          ...(tuning?.silenceMs === undefined ? {} : { silenceMs: tuning.silenceMs }),
+          ...(tuning?.minDbfs === undefined ? {} : { minWindowDbfs: tuning.minDbfs }),
+          endOfTurn:
+            endOfTurn && tuning?.smartTurn
+              ? {
+                  predictor: endOfTurn,
+                  threshold: tuning.smartTurn.threshold,
+                  maxWaitMs: tuning.smartTurn.maxWaitMs,
+                }
+              : null,
+        },
         this.logger,
       );
       const session = provider.createSession({ logger: this.logger, confirmMs: message.confirmMs });
@@ -373,6 +413,11 @@ export class LocalSpeechWorkerRuntime {
       case "session.reset":
         if (session && "reset" in session) {
           session.reset();
+        }
+        break;
+      case "session.skipEndOfTurnCheck":
+        if (session && "skipEndOfTurnCheck" in session) {
+          session.skipEndOfTurnCheck?.();
         }
         break;
     }

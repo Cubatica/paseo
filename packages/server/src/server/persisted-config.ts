@@ -172,6 +172,22 @@ const FeatureVoiceModeSchema = z
     turnDetection: z
       .object({
         provider: SpeechProviderIdSchema.optional(),
+        /** Silero speech probability needed to count a window as speech (0-1). */
+        threshold: z.number().gt(0).lt(1).optional(),
+        /** How long sound must last before it counts as speech. */
+        confirmMs: z.number().int().min(0).max(10_000).optional(),
+        /** How long silence must last before an utterance ends. */
+        silenceMs: z.number().int().min(1).max(10_000).optional(),
+        /** Windows quieter than this (dBFS) reach the detector as silence. */
+        minDbfs: z.number().min(-120).max(0).optional(),
+        /** Ask the Smart Turn end-of-turn model before ending an utterance on silence. */
+        smartTurn: z.boolean().optional(),
+        /** Smart Turn ONNX model path. Default: $PASEO_HOME/models/smart-turn/smart-turn-v3.2-cpu.onnx */
+        smartTurnModel: z.string().min(1).optional(),
+        /** Probability at or above which Smart Turn's verdict is "complete". */
+        smartTurnThreshold: z.number().gt(0).lt(1).optional(),
+        /** Longest silence to wait for more words after Smart Turn says "incomplete". */
+        smartTurnMaxWaitMs: z.number().int().min(0).max(30_000).optional(),
       })
       .strict()
       .optional(),

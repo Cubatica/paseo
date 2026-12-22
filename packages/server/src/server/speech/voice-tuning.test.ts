@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { readVoiceTuning } from "./voice-tuning.js";
+import { readVoiceTuning, resolveTurnDetectionTuning } from "./voice-tuning.js";
 
 describe("readVoiceTuning", () => {
   it("leaves everything at the defaults when nothing is set", () => {
@@ -46,5 +46,53 @@ describe("readVoiceTuning", () => {
     expect(tuning.vadSilenceMs).toBeUndefined();
     expect(tuning.vadMinDbfs).toBeUndefined();
     expect(tuning.bargeIn).toBe("transcript");
+  });
+});
+
+describe("resolveTurnDetectionTuning", () => {
+  it("turns Smart Turn on with the default model under PASEO_HOME", () => {
+    expect(resolveTurnDetectionTuning({ env: {}, persisted: undefined, paseoHome: "/h/" })).toEqual(
+      {
+        smartTurn: { modelPath: "/h/models/smart-turn/smart-turn-v3.2-cpu.onnx" },
+      },
+    );
+  });
+
+  it("reads config.json values, with the environment winning", () => {
+    expect(
+      resolveTurnDetectionTuning({
+        env: { PASEO_VOICE_VAD_THRESHOLD: "0.8", PASEO_VAD_CONFIRM_MS: "400" },
+        persisted: {
+          threshold: 0.7,
+          confirmMs: 350,
+          silenceMs: 900,
+          minDbfs: -45,
+          smartTurnModel: "/m.onnx",
+          smartTurnThreshold: 0.6,
+          smartTurnMaxWaitMs: 2500,
+        },
+        paseoHome: "/h",
+      }),
+    ).toEqual({
+      threshold: 0.8,
+      confirmMs: 400,
+      silenceMs: 900,
+      minDbfs: -45,
+      smartTurn: { modelPath: "/m.onnx", threshold: 0.6, maxWaitMs: 2500 },
+    });
+  });
+
+  it("turns Smart Turn off from config or env", () => {
+    expect(
+      resolveTurnDetectionTuning({ env: {}, persisted: { smartTurn: false }, paseoHome: "/h" })
+        .smartTurn,
+    ).toBeNull();
+    expect(
+      resolveTurnDetectionTuning({
+        env: { PASEO_VOICE_SMART_TURN: "0" },
+        persisted: { smartTurn: true },
+        paseoHome: "/h",
+      }).smartTurn,
+    ).toBeNull();
   });
 });

@@ -1,3 +1,4 @@
+import type { TurnDetectionTuning } from "../../voice-tuning.js";
 import type {
   StreamingTranscriptionCommittedEvent,
   StreamingTranscriptionEvent,
@@ -12,6 +13,7 @@ export interface LocalSpeechWorkerConfig {
   voiceTtsModel: string;
   voiceTtsSpeakerId?: number;
   voiceTtsSpeed?: number;
+  turnDetection?: TurnDetectionTuning;
 }
 
 export type LocalSpeechSessionKind = "voiceStt" | "dictationStt" | "vad";
@@ -63,6 +65,11 @@ export type LocalSpeechWorkerRequest =
     }
   | {
       type: "session.reset";
+      requestId: string;
+      sessionId: string;
+    }
+  | {
+      type: "session.skipEndOfTurnCheck";
       requestId: string;
       sessionId: string;
     }

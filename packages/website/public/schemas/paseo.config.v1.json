@@ -872,6 +872,43 @@
               "properties": {
                 "provider": {
                   "type": "string"
+                },
+                "threshold": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "exclusiveMaximum": 1
+                },
+                "confirmMs": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 10000
+                },
+                "silenceMs": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 10000
+                },
+                "minDbfs": {
+                  "type": "number",
+                  "minimum": -120,
+                  "maximum": 0
+                },
+                "smartTurn": {
+                  "type": "boolean"
+                },
+                "smartTurnModel": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "smartTurnThreshold": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "exclusiveMaximum": 1
+                },
+                "smartTurnMaxWaitMs": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 30000
                 }
               },
               "additionalProperties": false

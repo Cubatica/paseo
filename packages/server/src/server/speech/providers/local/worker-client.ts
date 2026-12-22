@@ -126,6 +126,7 @@ function summarizeWorkerRequest(message: LocalSpeechWorkerRequest): Record<strin
     case "session.clear":
     case "session.flush":
     case "session.reset":
+    case "session.skipEndOfTurnCheck":
     case "session.close":
       return { sessionId: message.sessionId };
     case "stt.transcribe":
@@ -284,6 +285,12 @@ export class LocalSpeechWorkerClient {
 
   resetSession(sessionId: string): void {
     void this.sendRequest({ type: "session.reset", sessionId }).catch((err) => {
+      this.emitSessionError(sessionId, err);
+    });
+  }
+
+  skipEndOfTurnCheck(sessionId: string): void {
+    void this.sendRequest({ type: "session.skipEndOfTurnCheck", sessionId }).catch((err) => {
       this.emitSessionError(sessionId, err);
     });
   }
@@ -790,6 +797,13 @@ class WorkerBackedTurnDetectionSession extends EventEmitter implements TurnDetec
     const sessionId = this.connectedSessionId;
     if (sessionId) {
       this.client.resetSession(sessionId);
+    }
+  }
+
+  skipEndOfTurnCheck(): void {
+    const sessionId = this.connectedSessionId;
+    if (sessionId) {
+      this.client.skipEndOfTurnCheck(sessionId);
     }
   }
 

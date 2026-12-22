@@ -657,6 +657,8 @@ export class VoiceSession {
           this.sessionLogger.debug("Voice VAD speech_started");
           this.isDetectorSpeaking = true;
           if (this.shouldDeferBargeIn()) {
+            // Sound during a reply: a "stop" must not wait for the end-of-turn model.
+            controller.skipEndOfTurnCheck();
             this.deferBargeIn(utteranceId);
             return;
           }

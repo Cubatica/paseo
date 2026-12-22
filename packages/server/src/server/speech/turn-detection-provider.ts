@@ -12,6 +12,11 @@ export interface TurnDetectionSession {
   flush(): void;
   reset(): void;
   close(): void;
+  /**
+   * End the current utterance on silence alone, without waiting for an end-of-turn
+   * model. Used for sound during a reply, where "stop" must not wait. Optional.
+   */
+  skipEndOfTurnCheck?(): void;
 
   on(event: "speech_started", handler: () => void): unknown;
   on(event: "speech_stopped", handler: () => void): unknown;

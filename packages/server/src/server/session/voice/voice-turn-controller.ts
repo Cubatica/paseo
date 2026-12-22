@@ -67,6 +67,8 @@ export interface VoiceTurnController {
   appendClientChunk(input: { audioBase64: string; format: string }): Promise<void>;
   /** End the utterance being captured now, as if the detector had reported silence. */
   endUtterance(): Promise<void>;
+  /** End the current utterance on silence alone, skipping the end-of-turn model. */
+  skipEndOfTurnCheck(): void;
 }
 
 interface TranscriptSegmentMeta {
@@ -560,6 +562,10 @@ export function createVoiceTurnController(params: {
         sttSession = null;
         state = { status: "idle" };
       });
+    },
+
+    skipEndOfTurnCheck(): void {
+      detector.skipEndOfTurnCheck?.();
     },
 
     async endUtterance(): Promise<void> {

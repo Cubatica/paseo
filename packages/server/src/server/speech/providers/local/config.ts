@@ -13,6 +13,7 @@ import {
   type LocalSttModelId,
   type LocalTtsModelId,
 } from "./models.js";
+import { resolveTurnDetectionTuning, type TurnDetectionTuning } from "../../voice-tuning.js";
 
 export interface LocalSpeechModelConfig {
   dictationStt: LocalSttModelId;
@@ -25,6 +26,7 @@ export interface LocalSpeechModelConfig {
 export interface LocalSpeechProviderConfig {
   modelsDir: string;
   models: LocalSpeechModelConfig;
+  turnDetection?: TurnDetectionTuning;
 }
 
 export interface ResolvedLocalSpeechConfig {
@@ -218,6 +220,11 @@ export function resolveLocalSpeechConfig(params: {
     local: parsed.includeProviderConfig
       ? {
           modelsDir: parsed.modelsDir,
+          turnDetection: resolveTurnDetectionTuning({
+            env: params.env,
+            persisted: params.persisted.features?.voiceMode?.turnDetection,
+            paseoHome: params.paseoHome,
+          }),
           models: {
             dictationStt: parsed.dictationLocalSttModel,
             voiceStt: parsed.voiceLocalSttModel,

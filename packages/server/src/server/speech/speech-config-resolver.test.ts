@@ -40,6 +40,7 @@ describe("resolveSpeechConfig", () => {
     });
     expect(result.speech.local).toEqual({
       modelsDir: path.join(paseoHome, "models", "local-speech"),
+      turnDetection: expect.any(Object),
       models: {
         dictationStt: "parakeet-tdt-0.6b-v2-int8",
         voiceStt: "parakeet-tdt-0.6b-v2-int8",
@@ -90,6 +91,7 @@ describe("resolveSpeechConfig", () => {
 
     expect(result.speech.local).toEqual({
       modelsDir: "/tmp/models",
+      turnDetection: expect.any(Object),
       models: {
         dictationStt: "parakeet-tdt-0.6b-v2-int8",
         voiceStt: "parakeet-tdt-0.6b-v2-int8",
@@ -212,6 +214,7 @@ describe("resolveSpeechConfig", () => {
     // turn_detection_unavailable.
     expect(result.speech.local).toEqual({
       modelsDir: path.join("/tmp/paseo-home", "models", "local-speech"),
+      turnDetection: expect.any(Object),
       models: {
         dictationStt: "parakeet-tdt-0.6b-v2-int8",
         voiceStt: "parakeet-tdt-0.6b-v2-int8",
@@ -249,6 +252,7 @@ describe("resolveSpeechConfig", () => {
     });
     expect(result.speech.local).toEqual({
       modelsDir: path.join("/tmp/paseo-home", "models", "local-speech"),
+      turnDetection: expect.any(Object),
       models: {
         dictationStt: "parakeet-tdt-0.6b-v2-int8",
         voiceStt: "parakeet-tdt-0.6b-v2-int8",

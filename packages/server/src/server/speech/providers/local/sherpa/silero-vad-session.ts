@@ -5,10 +5,13 @@ import { pcm16leToFloat32 } from "../../../audio.js";
 import type { TurnDetectionSession } from "../../../turn-detection-provider.js";
 import { loadSherpaOnnxNode } from "./sherpa-onnx-node-loader.js";
 import { readVoiceTuning } from "../../../voice-tuning.js";
+import { SMART_TURN_SAMPLES, type EndOfTurnPredictor } from "./smart-turn.js";
 
 const DEFAULT_SAMPLE_RATE = 16000;
 const DEFAULT_BUFFER_SIZE_SECONDS = 60;
-const DEFAULT_SILERO_THRESHOLD = 0.5;
+// Upstream uses 0.5. Our fork defaults to 0.7: coffee machines, vacuums and washing
+// machines score 0.5-0.7 on Silero, real speech scores well above.
+const DEFAULT_SILERO_THRESHOLD = 0.7;
 const DEFAULT_WINDOW_SIZE = 512;
 
 // Silero internal durations — kept low so isDetected() tracks actual sound.
@@ -19,6 +22,11 @@ const SILERO_MIN_SPEECH_DURATION = 0.1;
 // Our boundary detection thresholds (in milliseconds).
 const DEFAULT_CONFIRM_MS = 800;
 const DEFAULT_SILENCE_MS = 1000;
+
+// Smart Turn: after Silero's silence, an "incomplete" verdict holds the turn open until the
+// silence reaches this length, then the turn ends anyway.
+const DEFAULT_SMART_TURN_MAX_WAIT_MS = 3000;
+const DEFAULT_SMART_TURN_THRESHOLD = 0.5;
 
 // Silero judges the shape of a sound, not its level: after a reset it reports speech on
 // the residue an echo canceller leaves behind (-64 dBFS and below on an iPhone speaker,
@@ -88,6 +96,40 @@ export interface SherpaSileroVadSessionConfig {
   loadNative?: () => Pick<ReturnType<typeof loadSherpaOnnxNode>, "Vad" | "CircularBuffer">;
   /** Windows below this level are fed to the detector as silence. */
   minWindowDbfs?: number;
+  /**
+   * End-of-turn model asked when silence starts. A turn ends on silence only if it says
+   * "complete"; "incomplete" waits for more words until `maxWaitMs` of silence.
+   */
+  endOfTurn?: {
+    predictor: EndOfTurnPredictor;
+    threshold?: number;
+    maxWaitMs?: number;
+  } | null;
+}
+
+export interface EndOfTurnCheckEvent {
+  probability: number | null;
+  verdict: "complete" | "incomplete" | "error";
+  latencyMs: number;
+  /** Silence (ms) when the turn ended; null while the check result is only recorded. */
+  endedAfterSilenceMs: number | null;
+}
+
+interface TurnCheck {
+  id: number;
+  verdict: "pending" | "complete" | "incomplete" | "error";
+  probability: number | null;
+  startedAt: number;
+  latencyMs: number | null;
+}
+
+function resolveEndOfTurn(config: SherpaSileroVadSessionConfig["endOfTurn"]) {
+  if (!config) return null;
+  return {
+    predictor: config.predictor,
+    threshold: config.threshold ?? DEFAULT_SMART_TURN_THRESHOLD,
+    maxWaitMs: config.maxWaitMs ?? DEFAULT_SMART_TURN_MAX_WAIT_MS,
+  };
 }
 
 type VadPhase =
@@ -113,10 +155,26 @@ export class SherpaSileroVadSession extends EventEmitter implements TurnDetectio
   private connected = false;
   private phase: VadPhase = { state: "idle" };
   private windowTimestamp = 0;
-  private readonly logger;
+  private readonly logger: {
+    debug: (...args: unknown[]) => void;
+    info?: (...args: unknown[]) => void;
+  };
+  private readonly endOfTurn: {
+    predictor: EndOfTurnPredictor;
+    threshold: number;
+    maxWaitMs: number;
+  } | null;
+  /** The last 8 s of input audio, a ring buffer for the end-of-turn model. */
+  private readonly history = new Float32Array(SMART_TURN_SAMPLES);
+  private historyWrite = 0;
+  private historyFilled = 0;
+  private turnCheck: TurnCheck | null = null;
+  /** Cleared for the current utterance by skipEndOfTurnCheck(); back on when it ends. */
+  private endOfTurnForUtterance = true;
+  private turnCheckSeq = 0;
 
   constructor(params: {
-    logger: { debug: (...args: unknown[]) => void };
+    logger: { debug: (...args: unknown[]) => void; info?: (...args: unknown[]) => void };
     config?: SherpaSileroVadSessionConfig;
     loadNative?: () => Pick<ReturnType<typeof loadSherpaOnnxNode>, "Vad" | "CircularBuffer">;
   }) {
@@ -135,6 +193,7 @@ export class SherpaSileroVadSession extends EventEmitter implements TurnDetectio
     this.recentLoudWindows = Math.ceil((this.confirmMs + DETECTION_LAG_MS) / this.msPerWindow);
 
     const threshold = config.threshold ?? tuning.vadThreshold ?? DEFAULT_SILERO_THRESHOLD;
+    this.endOfTurn = resolveEndOfTurn(config.endOfTurn);
 
     this.logger.debug(
       {
@@ -143,6 +202,10 @@ export class SherpaSileroVadSession extends EventEmitter implements TurnDetectio
         sileroMinSpeechDuration: SILERO_MIN_SPEECH_DURATION,
         confirmMs: this.confirmMs,
         silenceMs: this.silenceMs,
+        minWindowDbfs: this.minWindowDbfs,
+        smartTurn: this.endOfTurn
+          ? { threshold: this.endOfTurn.threshold, maxWaitMs: this.endOfTurn.maxWaitMs }
+          : null,
         windowSize: this.windowSize,
         msPerWindow: this.msPerWindow,
         sampleRate: this.requiredSampleRate,
@@ -196,6 +259,7 @@ export class SherpaSileroVadSession extends EventEmitter implements TurnDetectio
       while (this.inputBuffer.size() > this.windowSize) {
         const window = this.inputBuffer.get(this.inputBuffer.head(), this.windowSize, false);
         this.inputBuffer.pop(this.windowSize);
+        if (this.endOfTurn) this.remember(window);
         const loud = windowLevelDbfs(window) >= this.minWindowDbfs;
         this.vad.acceptWaveform(loud ? window : this.silentWindow);
         this.windowTimestamp += this.msPerWindow;
@@ -219,6 +283,8 @@ export class SherpaSileroVadSession extends EventEmitter implements TurnDetectio
       if (this.phase.state === "speaking" || this.phase.state === "ending") {
         this.logger.debug("[VAD] Forcing speech_stopped after flush");
         this.phase = { state: "idle" };
+        this.turnCheck = null;
+        this.endOfTurnForUtterance = true;
         this.emit("speech_stopped");
       } else if (this.phase.state === "confirming") {
         this.logger.debug("[VAD] Discarding unconfirmed speech on flush");
@@ -237,7 +303,94 @@ export class SherpaSileroVadSession extends EventEmitter implements TurnDetectio
       // ignore native cleanup failures
     } finally {
       this.phase = { state: "idle" };
+      this.turnCheck = null;
+      this.endOfTurnForUtterance = true;
+      this.historyFilled = 0;
+      this.historyWrite = 0;
     }
+  }
+
+  private remember(window: Float32Array): void {
+    const size = this.history.length;
+    let offset = 0;
+    while (offset < window.length) {
+      const n = Math.min(window.length - offset, size - this.historyWrite);
+      this.history.set(window.subarray(offset, offset + n), this.historyWrite);
+      this.historyWrite = (this.historyWrite + n) % size;
+      offset += n;
+    }
+    this.historyFilled = Math.min(size, this.historyFilled + window.length);
+  }
+
+  private snapshotHistory(): Float32Array {
+    const out = new Float32Array(this.historyFilled);
+    const size = this.history.length;
+    const start = (this.historyWrite - this.historyFilled + size) % size;
+    const firstPart = Math.min(this.historyFilled, size - start);
+    out.set(this.history.subarray(start, start + firstPart), 0);
+    out.set(this.history.subarray(0, this.historyFilled - firstPart), firstPart);
+    return out;
+  }
+
+  skipEndOfTurnCheck(): void {
+    this.endOfTurnForUtterance = false;
+    this.turnCheck = null;
+  }
+
+  /** Silence has started: ask the end-of-turn model about the audio so far. */
+  private startTurnCheck(now: number): void {
+    if (!this.endOfTurn || !this.endOfTurnForUtterance) return;
+    const id = ++this.turnCheckSeq;
+    const check: TurnCheck = {
+      id,
+      verdict: "pending",
+      probability: null,
+      startedAt: now,
+      latencyMs: null,
+    };
+    this.turnCheck = check;
+    const { predictor, threshold } = this.endOfTurn;
+    const audio = this.snapshotHistory();
+    const started = performance.now();
+    void (async () => {
+      try {
+        const probability = await predictor.predict(audio);
+        check.latencyMs = performance.now() - started;
+        check.probability = probability;
+        check.verdict = probability >= threshold ? "complete" : "incomplete";
+        this.logger.debug(
+          { probability, verdict: check.verdict, latencyMs: Math.round(check.latencyMs) },
+          "[VAD] Smart Turn verdict",
+        );
+      } catch (error) {
+        check.latencyMs = performance.now() - started;
+        check.verdict = "error";
+        this.logger.debug({ err: error }, "[VAD] Smart Turn failed, ending on silence");
+      }
+    })();
+  }
+
+  /** Whether an utterance in silence for `elapsed` ms should end now. */
+  private shouldEndTurn(elapsed: number): boolean {
+    if (elapsed < this.silenceMs) return false;
+    const check = this.turnCheck;
+    if (!this.endOfTurn || !check) return true;
+    const capped = elapsed >= Math.max(this.silenceMs, this.endOfTurn.maxWaitMs);
+    if (check.verdict === "complete" || check.verdict === "error" || capped) {
+      const event: EndOfTurnCheckEvent = {
+        probability: check.probability,
+        verdict: check.verdict === "pending" ? "error" : check.verdict,
+        latencyMs: Math.round(check.latencyMs ?? -1),
+        endedAfterSilenceMs: Math.round(elapsed),
+      };
+      const fields = { ...event, pending: check.verdict === "pending" };
+      if (this.logger.info) this.logger.info(fields, "[VAD] Smart Turn: turn ended");
+      else this.logger.debug(fields, "[VAD] Smart Turn: turn ended");
+      this.emit("end_of_turn", event);
+      return true;
+    }
+    // "incomplete" (or no answer yet): keep listening for the rest of the sentence.
+    return false;
   }
 
   close(): void {
@@ -295,6 +448,7 @@ export class SherpaSileroVadSession extends EventEmitter implements TurnDetectio
         if (!detected) {
           this.logger.debug({ now }, "[VAD] speaking → ending (silence started)");
           this.phase = { state: "ending", startedAt: now };
+          this.startTurnCheck(now);
         }
         break;
       }
@@ -306,15 +460,18 @@ export class SherpaSileroVadSession extends EventEmitter implements TurnDetectio
             "[VAD] ending → speaking (speech resumed)",
           );
           this.phase = { state: "speaking" };
+          this.turnCheck = null;
           break;
         }
         const elapsed = now - this.phase.startedAt;
-        if (elapsed >= this.silenceMs) {
+        if (this.shouldEndTurn(elapsed)) {
           this.logger.debug(
             { elapsed, silenceMs: this.silenceMs },
             "[VAD] ending → idle (speech stopped)",
           );
           this.phase = { state: "idle" };
+          this.turnCheck = null;
+          this.endOfTurnForUtterance = true;
           this.emit("speech_stopped");
         }
         break;
